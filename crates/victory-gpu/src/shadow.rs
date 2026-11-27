@@ -645,7 +645,11 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = if crate::switch::prealloc_pools() {
+                    take_joined(&mut dirty)
+                } else {
+                    joined(std::mem::take(&mut *dirty))
+                };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -771,6 +775,25 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
             _ => out.push((from, to)),
         }
     }
+    out
+}
+
+/// Keep the producer's allocation for the next refresh. The submission
+/// takes only the joined runs; these offsets still describe exact bytes.
+fn take_joined(ranges: &mut Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if used > 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
+        }
+    }
+    let out = ranges[..used].to_vec();
+    ranges.clear();
     out
 }
 
@@ -916,6 +939,22 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn draining_dirty_runs_keeps_exact_ranges_and_reuses_storage() {
+        let mut dirty = Vec::with_capacity(8);
+        let allocation = dirty.as_ptr();
+        for ranges in [
+            &[(65, 67), (1, 2), (0, 1), (64, 65), (0, 1), (129, 130)][..],
+            &[(130, 131), (63, 65), (62, 64)][..],
+            &[],
+        ] {
+            dirty.extend_from_slice(ranges);
+            assert_eq!(super::take_joined(&mut dirty), joined(ranges.to_vec()));
+            assert!(dirty.is_empty());
+            assert_eq!(dirty.as_ptr(), allocation);
+        }
     }
 }
 

@@ -17,7 +17,8 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -195,9 +196,61 @@ struct Block<B> {
     since: u64,
 }
 
+#[derive(Default)]
+struct BlockSlots {
+    /// Vacant slots, lowest index first, to preserve block selection order.
+    free: BinaryHeap<Reverse<usize>>,
+    /// Slots eligible for an idle sweep: live blocks with no held or resting pieces.
+    empty: Vec<u64>,
+    /// Candidates in (creation submission, slot) order when no ripe block fits.
+    work: Vec<(u64, usize)>,
+}
+
+impl BlockSlots {
+    const BATCH: usize = 64;
+
+    fn grow<B>(&mut self, blocks: &mut Vec<Option<Block<B>>>) {
+        let words = (self.empty.len() * 2).max(1);
+        let capacity = words * Self::BATCH;
+        blocks.reserve_exact(capacity - blocks.len());
+        self.free.reserve_exact(capacity - self.free.len());
+        self.work.reserve_exact(capacity - self.work.len());
+        self.empty.resize(words, 0);
+    }
+
+    fn set_empty(&mut self, i: usize, empty: bool) {
+        let bit = 1u64 << (i % 64);
+        let word = &mut self.empty[i / 64];
+        if empty {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+
+    fn reclaim<B>(&mut self, blocks: &mut [Option<Block<B>>], keep: usize) {
+        let mut spare = 0;
+        for (word, empty) in self.empty.iter_mut().enumerate() {
+            let mut bits = *empty;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                spare += 1;
+                if spare > keep {
+                    let i = word * 64 + bit;
+                    *empty &= !(1u64 << bit);
+                    blocks[i] = None;
+                    self.free.push(Reverse(i));
+                }
+            }
+        }
+    }
+}
+
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
+    slots: Option<Box<BlockSlots>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -210,7 +263,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), slots: None, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -247,10 +300,18 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            let candidates = self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i)));
+            let mut legacy;
+            let work = if let Some(slots) = &mut self.slots {
+                slots.work.clear();
+                slots.work.extend(candidates);
+                &mut slots.work
+            } else {
+                legacy = candidates.collect();
+                &mut legacy
+            };
+            work.sort_unstable();
+            found = work.iter().find_map(|&(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         let (i, start) = match found {
             Some(found) => found,
@@ -260,6 +321,9 @@ impl<B: Clone> Pool<B> {
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
+        if let Some(slots) = &mut self.slots {
+            slots.set_empty(i, false);
+        }
         if ripe.ahead > 0 {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -267,7 +331,10 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.slots.as_ref().map_or_else(
+                || self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count(),
+                |slots| slots.empty.iter().map(|word| word.count_ones() as usize).sum(),
+            );
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -295,7 +362,22 @@ impl<B: Clone> Pool<B> {
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
-        let i = match self.blocks.iter().position(Option::is_none) {
+        if self.blocks.is_empty() && self.slots.is_none() && crate::switch::prealloc_pools() {
+            self.slots = Some(Box::default());
+        }
+        let vacant = if let Some(slots) = &mut self.slots {
+            if let Some(Reverse(i)) = slots.free.pop() {
+                Some(i)
+            } else {
+                if self.blocks.len() == slots.empty.len() * BlockSlots::BATCH {
+                    slots.grow(&mut self.blocks);
+                }
+                None
+            }
+        } else {
+            self.blocks.iter().position(Option::is_none)
+        };
+        let i = match vacant {
             Some(i) => i,
             None => {
                 self.blocks.push(None);
@@ -303,6 +385,9 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        if let Some(slots) = &mut self.slots {
+            slots.set_empty(i, true);
+        }
         i
     }
 
@@ -326,13 +411,22 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                if block.free.whole(BLOCK) {
+                    any = true;
+                    if let Some(slots) = &mut self.slots {
+                        slots.set_empty(piece.block, true);
+                    }
+                }
             }
         }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         if sweep || any || most < self.spare {
             self.spare = most;
+            if let Some(slots) = &mut self.slots {
+                slots.reclaim(&mut self.blocks, most);
+                return;
+            }
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
@@ -729,6 +823,46 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preallocated_slots_keep_the_same_blocks_and_reuse_vacancies() {
+        let mut legacy = Pool::new(SPARE_KEPT);
+        let mut pooled = Pool::new(SPARE_KEPT);
+        pooled.slots = Some(Box::default());
+        for i in 0..130 {
+            assert_eq!(pooled.add(i, i), legacy.add(i, i));
+        }
+        let occupied = |p: &Pool<u64>| p.blocks.iter().map(|b| b.as_ref().map(|b| b.memory)).collect::<Vec<_>>();
+        let ripe = Ripe { started: 200, finished: 0, ahead: 2 };
+        let (legacy_piece, _, _) = legacy.take_ripe(BLOCK, 1, 0, ripe, || unreachable!()).unwrap();
+        let (pooled_piece, _, _) = pooled.take_ripe(BLOCK, 1, 0, ripe, || unreachable!()).unwrap();
+        assert_eq!(pooled_piece, legacy_piece);
+        assert_eq!(pooled_piece.block, 0);
+        let (legacy_piece, _, _) = legacy.take_ripe(BLOCK, 1, 0, ripe, || unreachable!()).unwrap();
+        let (pooled_piece, _, _) = pooled.take_ripe(BLOCK, 1, 0, ripe, || unreachable!()).unwrap();
+        assert_eq!(pooled_piece, legacy_piece);
+        assert_eq!(pooled_piece.block, 1);
+        let work = &pooled.slots.as_ref().unwrap().work;
+        assert!(work.capacity() >= 130);
+
+        for pool in [&mut legacy, &mut pooled] {
+            pool.give(pooled_piece, 0);
+            pool.reclaim(REST - 1, 1, true);
+        }
+        assert_eq!(occupied(&pooled), occupied(&legacy));
+        assert_eq!(pooled.blocks(), 3);
+        for pool in [&mut legacy, &mut pooled] {
+            pool.reclaim(REST, 1, true);
+        }
+        assert_eq!(occupied(&pooled), occupied(&legacy));
+        assert_eq!(pooled.blocks(), 2);
+        let capacity = pooled.blocks.capacity();
+        for i in 0..128 {
+            assert_eq!(pooled.add(i, i), legacy.add(i, i));
+        }
+        assert_eq!(occupied(&pooled), occupied(&legacy));
+        assert_eq!(pooled.blocks.capacity(), capacity);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

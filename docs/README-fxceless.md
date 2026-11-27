@@ -314,9 +314,36 @@ Windows SDK's `bin/<version>/x64/dxil.dll`, then falls back to the DLL search
 path when no SDK copy is found. This is a test/offline-validation dependency;
 the translated shaders do not require it at runtime.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c6483e1c905cc8503583e034602f02f16a8601edb70af9c579155650db38ad3f -->
+
+## Preallocated upload metadata
+
+`VICTORY_PREALLOC_POOLS=1` enables the experimental storage layout. The
+texture and staging pools reserve block slots and free indices in batches
+of 64, track idle blocks with a bit mask, and reuse the candidate index
+buffer. The producer of dirty byte ranges for card uploads also keeps its
+allocation across submissions. Unset the variable or use any value other
+than `1` to select the original layout. Restart the process between runs.
+
+To compare on Windows, build once with
+`cargo build --locked --profile diag -p victory --features diagnostics`.
+Run the same scene with a warm shader cache and the same settings in two
+fresh processes. Leave the flag unset in the first and set
+`$env:VICTORY_PREALLOC_POOLS = '1'` in PowerShell for the second. Set
+`VICTORY_MEMORY_MAP=1` and `VICTORY_CARD_ACCOUNTING=1` in both. Compare
+host commit and staging memory, card upload bytes and range counts, and
+texture pass timing and refusal counts in the logs. Check that the scene
+renders the same after loading and streaming. A CPU allocation trace
+can show whether reallocations fall after warmup; process memory can
+remain higher because the buffers retain their peak capacity.
+
 ## Debugging
 
 A release build has no debugging aids. Build them in with
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```powershell
 cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
