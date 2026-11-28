@@ -408,8 +408,18 @@ static_vram 0x1E1D4D6 gpu_readonly_pool
 cpu_only 0x234567 cpu_scratch_pool
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8664aeacb88bd90f96f45f2dba7a475f9b7be356e411235ed8857fbbe577f5e5 -->
+
 Verify the RVAs for your exact executable build before using these
-directives. A patch changes the in-memory image for this run.
+directives. Patch bytes take two hexadecimal digits each and may use a
+`0x` prefix, for example `patch 0xFE4E50 C3` or
+`patch 0x14A2B0 0x90 90`. VIctory applies them to the mapped image after
+binding imports and before running title code. Malformed lines and
+patches that extend beyond the image are logged and skipped.
+
+<!-- /coderabbit-ai-generated:v1 -->
 A `static_vram` or `cpu_only` RVA points at an x64 call through the import
 table to `XMemVirtualAlloc` or `VirtualAlloc` (directly or through an import
 jump thunk). Only that call site is tagged. The allocation must be a

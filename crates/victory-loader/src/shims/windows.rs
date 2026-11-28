@@ -4,8 +4,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, Read
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use super::Directive;
+use super::{Directive, image_range};
 use crate::LoadedImage;
+
+const PAGE: usize = 4096; // Native Windows x64 pages.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolKind {
@@ -23,13 +25,10 @@ pub struct AllocatorHook<'a> {
 }
 
 fn address(image: &LoadedImage, rva: u32, len: usize) -> Result<usize, String> {
-    let rva = rva as usize;
-    if len > (image.info().size_of_image as usize).saturating_sub(rva) || len == 0 {
-        return Err("range lies outside the mapped title image".into());
-    }
+    let range = image_range(rva, len, image.info().size_of_image as usize)?;
     image
         .base()
-        .checked_add(rva)
+        .checked_add(range.start)
         .ok_or_else(|| "address overflow".into())
 }
 
@@ -55,12 +54,32 @@ fn read<const N: usize>(image: &LoadedImage, rva: u32) -> Result<[u8; N], String
     Ok(value)
 }
 
+fn write(image: &LoadedImage, rva: u32, bytes: &[u8]) -> Result<(), String> {
+    // SAFETY: the loaded image supplies its bounds; shims are applied before title code runs.
+    unsafe {
+        write_mapped(
+            image.base(),
+            image.info().size_of_image as usize,
+            rva,
+            bytes,
+        )
+    }
+}
+
 /// Restore each page independently: a patch can span sections with
 /// different protections. No bytes are changed until all pages are writable.
-fn write(image: &LoadedImage, rva: u32, bytes: &[u8]) -> Result<(), String> {
-    const PAGE: usize = 4096; // Native Windows x64 pages.
-    let at = address(image, rva, bytes.len())?;
-    let end = at.checked_add(bytes.len()).ok_or("address overflow")?;
+///
+/// The caller must keep the mapping reserved and ensure no concurrent access
+/// to its affected pages or their protections while writing.
+unsafe fn write_mapped(
+    base: usize,
+    size_of_image: usize,
+    rva: u32,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let range = image_range(rva, bytes.len(), size_of_image)?;
+    let end = base.checked_add(range.end).ok_or("address overflow")?;
+    let at = base + range.start;
     let mut pages = Vec::new();
     let mut result = Ok(());
     for page in (at & !(PAGE - 1)..end).step_by(PAGE) {
@@ -190,8 +209,9 @@ pub unsafe fn apply(image: &LoadedImage, exe: &Path, hooks: &[AllocatorHook<'_>]
         Directive::Patch(rva, bytes) => {
             write(image, rva, &bytes)?;
             tracing::info!(
+                target: "victory_loader::shims",
                 rva = format_args!("{rva:#x}"),
-                bytes = bytes.len(),
+                len = bytes.len(),
                 "applied runtime shim patch"
             );
             Ok(())
@@ -199,4 +219,71 @@ pub unsafe fn apply(image: &LoadedImage, exe: &Path, hooks: &[AllocatorHook<'_>]
         Directive::StaticVram(rva, pool) => install(image, rva, PoolKind::StaticVram, pool, hooks),
         Directive::CpuOnly(rva, pool) => install(image, rva, PoolKind::CpuOnly, pool, hooks),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    struct Mapping(*mut core::ffi::c_void);
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this is the base of the test's private reservation.
+            unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn patches_mapped_bytes_and_restores_each_pages_protection() {
+        // SAFETY: creates a private, initially zeroed two-page reservation.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!ptr.is_null());
+        let mapping = Mapping(ptr);
+        let base = mapping.0 as usize;
+        let mut old = 0;
+        // SAFETY: both ranges are individual committed pages in the reservation.
+        unsafe {
+            assert_ne!(
+                VirtualProtect(base as _, PAGE, PAGE_EXECUTE_READ, &mut old),
+                0
+            );
+            assert_ne!(
+                VirtualProtect((base + PAGE) as _, PAGE, PAGE_READONLY, &mut old),
+                0
+            );
+        }
+        let rva = (PAGE - 1) as u32;
+        // SAFETY: the test owns the mapped pages and nothing else accesses them.
+        unsafe {
+            assert!(write_mapped(base, PAGE, rva, &[0xab, 0xcd]).is_err());
+            assert_eq!(*((base + PAGE - 1) as *const u8), 0);
+            write_mapped(base, 2 * PAGE, rva, &[0x90, 0xc3]).unwrap();
+            assert_eq!(
+                std::slice::from_raw_parts((base + PAGE - 2) as *const u8, 4),
+                &[0, 0x90, 0xc3, 0]
+            );
+        }
+
+        for (address, expected) in [(base, PAGE_EXECUTE_READ), (base + PAGE, PAGE_READONLY)] {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: info is a writable buffer of the supplied length.
+            assert_ne!(
+                unsafe { VirtualQuery(address as _, &mut info, size_of_val(&info)) },
+                0
+            );
+            assert_eq!(info.Protect, expected);
+        }
+    }
 }

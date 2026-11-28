@@ -17,6 +17,25 @@ pub enum Directive {
     CpuOnly(u32, String),
 }
 
+fn hex_digits(word: &str) -> &str {
+    word.strip_prefix("0x")
+        .or_else(|| word.strip_prefix("0X"))
+        .unwrap_or(word)
+}
+
+fn image_range(
+    rva: u32,
+    len: usize,
+    size_of_image: usize,
+) -> Result<std::ops::Range<usize>, &'static str> {
+    let start = rva as usize;
+    let end = start
+        .checked_add(len)
+        .filter(|&end| len != 0 && end <= size_of_image)
+        .ok_or("range lies outside the mapped title image")?;
+    Ok(start..end)
+}
+
 fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -30,11 +49,7 @@ fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
     {
         return Err("unknown directive");
     }
-    let rva = words.next().ok_or("missing RVA")?;
-    let rva = rva
-        .strip_prefix("0x")
-        .or_else(|| rva.strip_prefix("0X"))
-        .unwrap_or(rva);
+    let rva = hex_digits(words.next().ok_or("missing RVA")?);
     if !rva.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected a hexadecimal RVA");
     }
@@ -42,10 +57,13 @@ fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
     if kind.eq_ignore_ascii_case("patch") {
         let bytes: Result<Vec<_>, _> = words
             .map(|word| {
-                if word.len() != 2 || !word.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("expected two hexadecimal digits per byte");
+                let digits = hex_digits(word);
+                if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(
+                        "expected two hexadecimal digits per byte, optionally prefixed by 0x",
+                    );
                 }
-                u8::from_str_radix(word, 16).map_err(|_| "invalid patch byte")
+                u8::from_str_radix(digits, 16).map_err(|_| "invalid patch byte")
             })
             .collect();
         let bytes = bytes?;
@@ -168,7 +186,12 @@ mod tests {
             "patch 100000000 90",
             "patch 2",
             "patch 2 9",
-            "patch 2 0x90",
+            "patch 2 0x",
+            "patch 2 0x9",
+            "patch 2 0x900",
+            "patch 2 0xGG",
+            "patch 2 90 0XG1",
+            "patch 2 +9",
             "patch 2 9z",
             "static_vram 1",
             "static_vram 1 a b",
@@ -176,6 +199,33 @@ mod tests {
         ] {
             assert!(parse(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn parses_single_and_multiple_patch_bytes() {
+        assert_eq!(
+            parse("patch 0xFE4E50 C3"),
+            Ok(Some(Directive::Patch(0xfe4e50, vec![0xc3])))
+        );
+        assert_eq!(
+            parse("PaTcH 0x14A2B0 90 90 90 90"),
+            Ok(Some(Directive::Patch(0x14a2b0, vec![0x90; 4])))
+        );
+        assert_eq!(
+            parse("patch 0x14A2B0 0x90 EB 0Xff"),
+            Ok(Some(Directive::Patch(0x14a2b0, vec![0x90, 0xeb, 0xff])))
+        );
+    }
+
+    #[test]
+    fn image_ranges_are_nonempty_and_bounded() {
+        assert_eq!(image_range(0, 1, 16), Ok(0..1));
+        assert_eq!(image_range(15, 1, 16), Ok(15..16));
+        assert!(image_range(16, 1, 16).is_err());
+        assert!(image_range(17, 1, 16).is_err());
+        assert!(image_range(15, 2, 16).is_err());
+        assert!(image_range(0, 0, 16).is_err());
+        assert!(image_range(1, usize::MAX, 16).is_err());
     }
 
     #[test]
@@ -199,7 +249,7 @@ mod tests {
         for (name, text) in [
             (
                 "01_any.shim",
-                "\u{feff}patch 1 90\ninvalid line\npatch 2 FF",
+                "\u{feff}patch 1 0x90\npatch 1 0xGG\npatch 2 FF",
             ),
             ("02_any.TXT", "patch 3 AA"),
             ("other.exe.txt", "patch 4 AA"),
