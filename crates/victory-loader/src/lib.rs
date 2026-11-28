@@ -31,6 +31,8 @@ pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+#[cfg(any(windows, test))]
+pub mod shims;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

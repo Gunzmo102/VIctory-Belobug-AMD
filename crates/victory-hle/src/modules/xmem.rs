@@ -2016,6 +2016,94 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+type ShimSites = RwLock<BTreeMap<usize, Arc<str>>>;
+static XMEM_SHIMS: ShimSites = RwLock::new(BTreeMap::new());
+static VIRTUAL_SHIMS: ShimSites = RwLock::new(BTreeMap::new());
+
+fn shim_site(sites: &ShimSites, after: usize, pool: String) {
+    sites.write().unwrap_or_else(|e| e.into_inner()).insert(after, pool.into());
+}
+
+/// Only allocations called directly by a verified title instruction are tagged.
+#[inline(never)]
+fn shim_caller(sites: &ShimSites) -> Option<Arc<str>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: one result slot; skip this function and its allocator wrapper.
+    if unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } != 1 {
+        return None;
+    }
+    sites.read().unwrap_or_else(|e| e.into_inner()).get(&(frame as usize)).cloned()
+}
+
+fn shim_allocation(pool: Arc<str>, at: *mut c_void, size: usize, kind: u32, fresh: bool, protect: u32) {
+    if at.is_null() {
+        return;
+    }
+    // Private reservations can become static once a buffer is committed.
+    // Placeholder mappings and commits into existing arenas stay dynamic.
+    const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    let placeholder = kind & MEM_RESERVE_PLACEHOLDER != 0 || kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
+    let unreadable = protect & READABLE == 0 || protect & 0x100 /* PAGE_GUARD */ != 0;
+    if !fresh || placeholder || kind & MEM_COMMIT != 0 && unreadable {
+        tracing::warn!(%pool, "static VRAM requires a fresh private allocation with readable committed bytes");
+        return;
+    }
+    if !victory_gpu::register_static_vram(at as usize, size, pool.clone()) {
+        tracing::warn!(%pool, "static VRAM allocation overlaps another pool or has an invalid range");
+    }
+}
+
+#[inline(never)]
+extern "system" fn shim_xmem_alloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32) -> *mut c_void {
+    let pool = shim_caller(&XMEM_SHIMS);
+    let at = XMemVirtualAlloc(base, size, kind, flags, protect);
+    if let Some(pool) = pool {
+        let protect = protect & HOST_PROTECTION;
+        shim_allocation(pool, at, size, kind, base.is_null() || kind & MEM_RESERVE != 0, if protect == 0 { PAGE_NOACCESS } else { protect });
+    }
+    at
+}
+
+#[inline(never)]
+extern "system" fn shim_virtual_alloc(base: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: preserve the caller's last-error value across shim bookkeeping.
+    let before = unsafe { GetLastError() };
+    let pool = shim_caller(&VIRTUAL_SHIMS);
+    // SAFETY: delegates the original title call unchanged, including last error.
+    let at = unsafe { SetLastError(before); VirtualAlloc(base, size, kind, protect) };
+    if let Some(pool) = pool {
+        // SAFETY: preserve the allocator's last-error value.
+        let after = unsafe { GetLastError() };
+        if !at.is_null() {
+            victory_gpu::title_memory_allocated(at as usize, size);
+            shim_allocation(pool, at, size, kind, base.is_null() || kind & MEM_RESERVE != 0, protect);
+        }
+        // SAFETY: restores the thread's value.
+        unsafe { SetLastError(after) };
+    }
+    at
+}
+
+pub fn shim_allocators() -> [victory_loader::shims::AllocatorHook<'static>; 2] {
+    use victory_loader::shims::AllocatorHook;
+    [
+        AllocatorHook {
+            import: "XMemVirtualAlloc",
+            original: XMemVirtualAlloc as *const () as usize,
+            wrapper: shim_xmem_alloc as *const () as usize,
+            register: |after, pool| shim_site(&XMEM_SHIMS, after, pool),
+        },
+        AllocatorHook {
+            import: "VirtualAlloc",
+            original: VirtualAlloc as *const () as usize,
+            wrapper: shim_virtual_alloc as *const () as usize,
+            register: |after, pool| shim_site(&VIRTUAL_SHIMS, after, pool),
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,6 +94,10 @@ mod shadow;
 mod tiles;
 pub mod signature;
 mod switch;
+#[cfg(any(windows, test))]
+mod static_vram;
+#[cfg(windows)]
+pub use static_vram::register_static_vram;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

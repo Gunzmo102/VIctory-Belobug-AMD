@@ -238,6 +238,8 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // SAFETY: the executable and its imports are mapped, but no title code has run.
+    unsafe { victory_loader::shims::apply(&image, &exe_name, &victory_hle::modules::xmem::shim_allocators()) };
     victory_loader::report_crashes();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));

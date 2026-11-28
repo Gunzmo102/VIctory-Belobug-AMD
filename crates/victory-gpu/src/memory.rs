@@ -287,7 +287,12 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
+        // A static buffer already backed by the card is known without a
+        // commitment query or a write-watch probe. CPU-side probes elsewhere
+        // still check accessibility before touching guest memory.
+        let static_copy = crate::static_vram::containing(at as u64, PAGE).is_some()
+            && crate::shadow::peek(at as u64, PAGE).is_some_and(|copy| copy.static_vram());
+        let ours = static_copy || crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
             self.refused.insert(page);
@@ -564,6 +569,9 @@ impl Memory {
     /// the write watch here: the submission's asking stands.)
     fn land(&mut self, address: u64) {
         let page = address / PAGE;
+        if self.copy_of(page).is_some_and(|index| self.copies[index].static_vram()) {
+            return;
+        }
         if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }

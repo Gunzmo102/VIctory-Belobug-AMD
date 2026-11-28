@@ -89,6 +89,9 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Opt-in allocation whose initialized bytes are uploaded only once.
+    static_pool: Option<Arc<crate::static_vram::Pool>>,
+    static_upload: std::sync::Once,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -363,7 +366,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+    let there = card_room_for(size, false);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -392,12 +395,12 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, static_vram: bool) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if (!static_vram && size < least) || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -3075,6 +3078,7 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
+                    && !s.static_vram()
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3176,6 +3180,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.static_vram() {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -3255,6 +3262,8 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            static_pool: None,
+            static_upload: std::sync::Once::new(),
             window: false,
             changes_only: Default::default(),
             mapped: false,
@@ -3279,6 +3288,9 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.static_vram() {
+            return;
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3301,6 +3313,9 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        if self.static_vram() {
+            return;
+        }
         if self.place.is_some() {
             return;
         }
@@ -3419,6 +3434,9 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        if self.static_vram() {
+            return 0;
+        }
         if self.place.is_some() {
             return 0;
         }
@@ -4006,6 +4024,15 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if self.static_vram() {
+            let mut uploaded = 0;
+            self.static_upload.call_once(|| {
+                // First use takes the CPU's initial contents, even if the
+                // first GPU view asks for only part of the buffer.
+                uploaded = self.copy(start, end);
+            });
+            return uploaded;
+        }
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -4038,6 +4065,9 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if self.static_vram() {
+            return self.static_upload.is_completed();
+        }
         if self.place.is_some() {
             return true;
         }
@@ -4412,6 +4442,10 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    pub(crate) fn static_vram(&self) -> bool {
+        self.static_pool.as_ref().is_some_and(|pool| pool.active.load(Ordering::Acquire))
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords
@@ -5153,6 +5187,46 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
+/// Static mode starts only after device-local backing is available.
+fn static_copy(start: u64, len: u64, window: bool) -> Option<Arc<Shadow>> {
+    let pool = crate::static_vram::containing(start, len)?;
+    let host = host()?;
+    let size = len.checked_next_multiple_of(1 << 16)?;
+    if !cards() || size >= 1 << 30 || !host.card_ready() {
+        tracing::warn!(pool = %pool.name, len, "static VRAM copy is unsupported for this buffer; using ordinary synchronization");
+        return None;
+    }
+    // A shim may tag the original reservation. Only a fully readable
+    // buffer can start static mode; this probe is made when creating it.
+    if !crate::texture::committed(start as *const u8, len as usize) {
+        tracing::warn!(pool = %pool.name, len, "static VRAM buffer is not fully committed; using ordinary synchronization");
+        return None;
+    }
+    let (staging, data) = host.shared_buffer(size)?;
+    let Some(buffer) = card_room_for(size, true) else {
+        tracing::warn!(pool = %pool.name, start = format_args!("{start:#x}"), len, "static VRAM backing unavailable; using ordinary synchronization");
+        return None;
+    };
+    if window {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+    crate::host::name(&buffer, || format!("static VRAM {} {start:#x}+{len:#x}", pool.name));
+    // SAFETY: the freshly created live resource.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = window;
+    shadow.card = Some(Card {
+        staging, before: Mutex::default(), dirty: Mutex::default(), sent: Mutex::default(),
+        touched: Default::default(), size,
+    });
+    shadow.static_pool = Some(pool.clone());
+    let shadow = Arc::new(shadow);
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    tracing::info!(pool = %pool.name, start = format_args!("{start:#x}"), len, "backed static buffer with device-local memory");
+    Some(shadow)
+}
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     buffers().remove(&(start, resource));
@@ -5291,6 +5365,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
+        if let Some(shadow) = static_copy(key.0, len, false) {
+            entry.shadow = Some(shadow.clone());
+            return Some(shadow);
+        }
         // In place, if asked for and the memory can be opened
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
@@ -5513,6 +5591,9 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(shadow) = static_copy(start, len, false) {
+        return Some(shadow);
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5574,6 +5655,11 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let static_window = crate::static_vram::containing(address, end - address).map(|pool| {
+        let start = named.0.max(pool.start as u64);
+        let end = (named.0 + named.1).min(pool.end as u64);
+        (start, end - start)
+    });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -5592,7 +5678,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if static_window.is_none() && !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -5600,7 +5686,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = if let Some(window) = static_window {
+        window
+    } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
@@ -5615,6 +5703,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    if let Some(shadow) = static_copy(start, len, true) {
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
@@ -5723,8 +5816,14 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            shadow.static_vram() || Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
+    }
+    if let Some(shadow) = static_copy(address, len, false) {
+        map.insert((address, len), (shadow.clone(), now));
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+        return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));

@@ -375,7 +375,56 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2ec49412c3e03393ab9f97e3dd80ab5bccf9eccb0511679c1c0f8ce3e5f15f56 -->
+
+## Runtime shims
+
+When running a title with `--execute`, VIctory reads UTF-8 `.shim` and
+`.txt` files from `./shims` in the current working directory. Set
+`VICTORY_SHIMS_DIR` to use a different directory. A missing directory
+is fine. Files run in filename order and directives run in line order;
+invalid lines warn and are skipped. A file named `game.exe.shim` or
+`game.exe.txt` applies only to `game.exe`, ignoring case. Other
+filenames apply to any title.
+
+```text
+# RVAs are hexadecimal and relative to the main title's loaded image.
+patch 0x14A2B0 90 90 90 90
+static_vram 0x1E1D4D6 gpu_readonly_pool
+```
+
+Verify the RVAs for your exact executable build before using either
+directive. A patch changes the in-memory image for this run. A
+`static_vram` RVA points at an x64 call through the import table to
+`XMemVirtualAlloc` or `VirtualAlloc` (directly, or through an import
+jump thunk). Only that call site is tagged. The allocation must be
+a fresh private allocation or reservation. A buffer in a tagged
+reservation uses static backing only if its full range is readable and
+committed when its host copy is created. Placeholder mappings and
+commits into an existing arena are left on the usual path.
+
+Use static pools for buffers fully initialized by the CPU before their
+first GPU use and whose later contents the CPU does not need to change
+or read back. The first refresh uploads the buffer. Later refreshes skip
+CPU dirty tracking and GPU writes to that copy are kept on the card.
+Separate host copies of overlapping views do not share GPU writes.
+Texture detiling and CPU-side accessibility checks still use their normal
+paths. If VIctory cannot create a device-local copy within its normal
+card budget, it uses ordinary synchronization. Freeing, decommitting,
+or remapping the allocation invalidates the static registration.
+
+Use the info log to confirm that the shim loaded, the site was installed,
+the pool was registered, and a device-local copy was created. On Windows
+compare the same scene with and without the shim using
+`cargo build --locked --profile diag -p victory --features diagnostics`.
+Verify rendering as well as host copy and upload counters; lower transfer
+volume alone does not establish that the selected range is safe to tag.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](../LICENSE).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
