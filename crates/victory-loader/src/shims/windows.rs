@@ -176,10 +176,10 @@ fn install(
 /// # Safety
 /// No thread may run code in the image or use its imports until this returns.
 /// The wrappers must match the original addresses' ABI and live for the run.
-pub unsafe fn apply(image: &LoadedImage, exe: &str, hooks: &[AllocatorHook<'_>]) {
-    let dir = std::env::var_os("VICTORY_SHIMS_DIR")
-        .map_or_else(|| "./shims".into(), std::path::PathBuf::from);
-    super::visit(Path::new(&dir), exe, |directive| match directive {
+pub unsafe fn apply(image: &LoadedImage, exe: &Path, hooks: &[AllocatorHook<'_>]) {
+    let dir = super::directory(exe, std::env::var_os("VICTORY_SHIMS_DIR"));
+    let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+    super::visit(&dir, &exe_name, |directive| match directive {
         Directive::Patch(rva, bytes) => {
             write(image, rva, &bytes)?;
             tracing::info!(

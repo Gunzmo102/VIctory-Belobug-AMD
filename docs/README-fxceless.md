@@ -381,13 +381,21 @@ title's data folder.
 
 ## Runtime shims
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6b1251e3031f7bc396f2f2c52bd04e710900178fee3f6d100f08cdeee1ecf1cf -->
+
 When running a title with `--execute`, VIctory reads UTF-8 `.shim` and
-`.txt` files from `./shims` in the current working directory. Set
-`VICTORY_SHIMS_DIR` to use a different directory. A missing directory
-is fine. Files run in filename order and directives run in line order;
-invalid lines warn and are skipped. A file named `game.exe.shim` or
-`game.exe.txt` applies only to `game.exe`, ignoring case. Other
-filenames apply to any title.
+`.txt` files from the `shims` directory beside the target executable.
+For example, `<path>/game.exe` uses `<path>/shims`. Set
+`VICTORY_SHIMS_DIR` to use a different directory; a relative override
+is relative to the current working directory. A missing directory is fine.
+Files run in filename order and directives run in line order; invalid lines
+warn and are skipped. A file named `game.exe.shim` or `game.exe.txt`
+applies only to `game.exe`, ignoring case. Other filenames apply to any
+title.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```text
 # RVAs are hexadecimal and relative to the main title's loaded image.

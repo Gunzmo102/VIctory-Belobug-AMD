@@ -2,6 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
+/// Choose the override if set, otherwise look beside the title executable.
+fn directory(exe: &Path, override_dir: Option<std::ffi::OsString>) -> PathBuf {
+    override_dir.map_or_else(
+        || exe.parent().unwrap_or_else(|| Path::new(".")).join("shims"),
+        PathBuf::from,
+    )
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Directive {
     Patch(u32, Vec<u8>),
@@ -194,5 +202,47 @@ mod tests {
         visit(&dir.path().join("missing"), "game.exe", |_| {
             panic!("no files")
         });
+    }
+
+    #[test]
+    fn discovery_uses_the_executable_directory_or_the_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let title = temp.path().join("title");
+        let runtime = temp.path().join("runtime");
+        let exe = title.join("game.exe");
+        std::fs::create_dir_all(title.join("shims")).unwrap();
+        std::fs::create_dir_all(runtime.join("shims")).unwrap();
+        std::fs::write(title.join("shims/title.shim"), "patch 1 11").unwrap();
+        std::fs::write(runtime.join("shims/override.txt"), "patch 2 22").unwrap();
+
+        let read = |directory: &Path| {
+            let mut seen = Vec::new();
+            visit(directory, "game.exe", |directive| {
+                seen.push(directive);
+                Ok(())
+            });
+            seen
+        };
+        assert_eq!(
+            read(&directory(&exe, None)),
+            [Directive::Patch(1, vec![0x11])]
+        );
+        assert_eq!(
+            read(&directory(
+                &exe,
+                Some(runtime.join("shims").into_os_string())
+            )),
+            [Directive::Patch(2, vec![0x22])]
+        );
+        assert_eq!(directory(Path::new("game.exe"), None), Path::new("shims"));
+        assert_eq!(
+            directory(Path::new("games/title/game.exe"), None),
+            Path::new("games/title/shims")
+        );
+        assert_eq!(
+            directory(&exe, Some("relative/shims".into())),
+            Path::new("relative/shims")
+        );
+        assert_eq!(directory(&exe, Some("".into())), Path::new(""));
     }
 }
