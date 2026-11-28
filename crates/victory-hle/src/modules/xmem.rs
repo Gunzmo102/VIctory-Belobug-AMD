@@ -1989,6 +1989,13 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    if kind == MEM_RELEASE && size == 0 {
+        return victory_gpu::release_cpu_only(address as usize, || {
+            // SAFETY: the title's own arguments.
+            let result = unsafe { VirtualFree(address, size, kind) };
+            (result, result != 0)
+        });
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
@@ -2016,17 +2023,24 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-type ShimSites = RwLock<BTreeMap<usize, Arc<str>>>;
+use victory_gpu::MemoryHint;
+use victory_loader::shims::PoolKind;
+
+type ShimSites = RwLock<BTreeMap<usize, MemoryHint>>;
 static XMEM_SHIMS: ShimSites = RwLock::new(BTreeMap::new());
 static VIRTUAL_SHIMS: ShimSites = RwLock::new(BTreeMap::new());
 
-fn shim_site(sites: &ShimSites, after: usize, pool: String) {
-    sites.write().unwrap_or_else(|e| e.into_inner()).insert(after, pool.into());
+fn shim_site(sites: &ShimSites, after: usize, kind: PoolKind, pool: String) {
+    let hint = match kind {
+        PoolKind::StaticVram => MemoryHint::StaticVram(pool.into()),
+        PoolKind::CpuOnly => MemoryHint::CpuOnly(pool.into()),
+    };
+    sites.write().unwrap_or_else(|e| e.into_inner()).insert(after, hint);
 }
 
 /// Only allocations called directly by a verified title instruction are tagged.
 #[inline(never)]
-fn shim_caller(sites: &ShimSites) -> Option<Arc<str>> {
+fn shim_caller(sites: &ShimSites) -> Option<MemoryHint> {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     let mut frame = std::ptr::null_mut();
     // SAFETY: one result slot; skip this function and its allocator wrapper.
@@ -2036,7 +2050,7 @@ fn shim_caller(sites: &ShimSites) -> Option<Arc<str>> {
     sites.read().unwrap_or_else(|e| e.into_inner()).get(&(frame as usize)).cloned()
 }
 
-fn shim_allocation(pool: Arc<str>, at: *mut c_void, size: usize, kind: u32, fresh: bool, protect: u32) {
+fn shim_allocation(hint: MemoryHint, at: *mut c_void, size: usize, kind: u32, fresh: bool, protect: u32) {
     if at.is_null() {
         return;
     }
@@ -2045,12 +2059,12 @@ fn shim_allocation(pool: Arc<str>, at: *mut c_void, size: usize, kind: u32, fres
     const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
     let placeholder = kind & MEM_RESERVE_PLACEHOLDER != 0 || kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     let unreadable = protect & READABLE == 0 || protect & 0x100 /* PAGE_GUARD */ != 0;
-    if !fresh || placeholder || kind & MEM_COMMIT != 0 && unreadable {
-        tracing::warn!(%pool, "static VRAM requires a fresh private allocation with readable committed bytes");
+    if !fresh || placeholder || matches!(hint, MemoryHint::StaticVram(_)) && kind & MEM_COMMIT != 0 && unreadable {
+        tracing::warn!(?hint, "shim requires a fresh private allocation; static VRAM also requires readable committed bytes");
         return;
     }
-    if !victory_gpu::register_static_vram(at as usize, size, pool.clone()) {
-        tracing::warn!(%pool, "static VRAM allocation overlaps another pool or has an invalid range");
+    if !victory_gpu::register_memory_hint(at as usize, size, hint.clone()) {
+        tracing::warn!(?hint, "shim allocation overlaps another pool or has an invalid range");
     }
 }
 
@@ -2093,13 +2107,13 @@ pub fn shim_allocators() -> [victory_loader::shims::AllocatorHook<'static>; 2] {
             import: "XMemVirtualAlloc",
             original: XMemVirtualAlloc as *const () as usize,
             wrapper: shim_xmem_alloc as *const () as usize,
-            register: |after, pool| shim_site(&XMEM_SHIMS, after, pool),
+            register: |after, kind, pool| shim_site(&XMEM_SHIMS, after, kind, pool),
         },
         AllocatorHook {
             import: "VirtualAlloc",
             original: VirtualAlloc as *const () as usize,
             wrapper: shim_virtual_alloc as *const () as usize,
-            register: |after, pool| shim_site(&VIRTUAL_SHIMS, after, pool),
+            register: |after, kind, pool| shim_site(&VIRTUAL_SHIMS, after, kind, pool),
         },
     ]
 }

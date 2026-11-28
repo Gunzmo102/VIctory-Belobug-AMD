@@ -1453,8 +1453,8 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             return;
         }
         list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
+            if crate::texture::cpu_committed(src as *const u8, len)
+                && crate::texture::cpu_committed(dst as *const u8, len)
             {
                 // SAFETY: both ranges are committed title memory.
                 unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
@@ -2007,7 +2007,7 @@ impl ValueWait {
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
-            && !crate::texture::committed(self.address as *const u8, bytes)
+            && !crate::texture::cpu_committed(self.address as *const u8, bytes)
         {
             return true;
         }

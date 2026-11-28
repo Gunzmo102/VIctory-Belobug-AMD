@@ -7,13 +7,19 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use super::Directive;
 use crate::LoadedImage;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolKind {
+    StaticVram,
+    CpuOnly,
+}
+
 /// An already bound allocation import and a wrapper with the same ABI.
 /// The callback registers the return PC of a verified call instruction.
 pub struct AllocatorHook<'a> {
     pub import: &'a str,
     pub original: usize,
     pub wrapper: usize,
-    pub register: fn(usize, String),
+    pub register: fn(usize, PoolKind, String),
 }
 
 fn address(image: &LoadedImage, rva: u32, len: usize) -> Result<usize, String> {
@@ -141,6 +147,7 @@ fn slot_at(image: &LoadedImage, site: u32) -> Result<(u32, u32), String> {
 fn install(
     image: &LoadedImage,
     site: u32,
+    kind: PoolKind,
     pool: String,
     hooks: &[AllocatorHook<'_>],
 ) -> Result<(), String> {
@@ -166,8 +173,8 @@ fn install(
     if bound != hook.wrapper {
         write(image, slot, &hook.wrapper.to_le_bytes())?;
     }
-    (hook.register)(image.base() + after as usize, pool.clone());
-    tracing::info!(rva = format_args!("{site:#x}"), %pool, %import, "installed static VRAM allocation site");
+    (hook.register)(image.base() + after as usize, kind, pool.clone());
+    tracing::info!(rva = format_args!("{site:#x}"), %pool, %import, ?kind, "installed shim allocation site");
     Ok(())
 }
 
@@ -189,6 +196,7 @@ pub unsafe fn apply(image: &LoadedImage, exe: &Path, hooks: &[AllocatorHook<'_>]
             );
             Ok(())
         }
-        Directive::StaticVram(rva, pool) => install(image, rva, pool, hooks),
+        Directive::StaticVram(rva, pool) => install(image, rva, PoolKind::StaticVram, pool, hooks),
+        Directive::CpuOnly(rva, pool) => install(image, rva, PoolKind::CpuOnly, pool, hooks),
     });
 }

@@ -4466,10 +4466,10 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
-        declared.retain(|(s, _)| !s.static_vram());
+        declared.retain(|(s, _)| !s.static_vram() && !s.cpu_only());
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !l.0.static_vram() && !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+            picked.looked.iter().filter(|l| !l.0.static_vram() && !l.0.cpu_only() && !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4867,7 +4867,7 @@ impl Host {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
-                    .filter(|r| !r.picked)
+                    .filter(|r| !r.picked && !r.shadow.cpu_only())
                     .flat_map(|r| {
                         (0..r.span.pieces).map(move |p| {
                             let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
@@ -4877,7 +4877,7 @@ impl Host {
                     })
                     .collect();
                 let fetched = flagged_pieces(&flags);
-                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                for r in plan.ranges.iter().filter(|r| !r.picked && !r.shadow.cpu_only()) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
@@ -5258,7 +5258,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
-        for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+        for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked && !r.shadow.cpu_only()) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
@@ -8835,7 +8835,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     static ASK: OnceLock<bool> = OnceLock::new();
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
-    if ask_first && !crate::texture::committed(dst, len) {
+    if ask_first && !crate::texture::cpu_committed(dst, len) {
         return;
     }
     if title_dst {
@@ -8856,7 +8856,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
-    if title_dst && !ask_first && !crate::texture::committed(dst, len) {
+    if title_dst && !ask_first && !crate::texture::cpu_committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
         return;
     }

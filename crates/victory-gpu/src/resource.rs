@@ -1612,7 +1612,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
-    if r.desc.dimension == BUFFER {
+    if r.desc.dimension == BUFFER || cpu_only_texture(this) {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2720,6 +2720,17 @@ impl OnDemand {
             crate::descriptor::host::levels_changed(memory);
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn cpu_only_texture(this: This) -> bool {
+    if !crate::memory_hint::has_cpu_only() {
+        return false;
+    }
+    texture_memory(this).is_some_and(|(at, desc)| {
+        let len = texture_layout(&desc).map_or(1, |layout| layout.size.max(1));
+        crate::memory_hint::cpu_only(at as u64, len)
+    })
 }
 
 /// A texture's console memory and description; `None` for buffers.

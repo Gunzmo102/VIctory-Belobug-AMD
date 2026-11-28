@@ -315,6 +315,9 @@ pub(crate) struct Tracked {
 /// Tracks a runtime GPU-memory range, including physical-page views when
 /// `views` is true. Other process memory is not tracked.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
+    if crate::memory_hint::cpu_only(start as u64, len as u64) {
+        return None;
+    }
     let end = start.checked_add(len)?;
     if len == 0 || writes(start, end, views).is_none() {
         return None;
@@ -686,6 +689,9 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if crate::memory_hint::cpu_only((first * PAGE) as u64, ((last - first) * PAGE) as u64) {
+        return None;
+    }
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -1249,6 +1255,9 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    if crate::memory_hint::cpu_only(start as u64, end.saturating_sub(start) as u64) {
+        return None;
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -2107,6 +2116,9 @@ pub(crate) fn look_at_holes() {
     };
     let mut until = 0;
     for block in blocks {
+        if crate::memory_hint::cpu_only((block * BLOCK) as u64, BLOCK as u64) {
+            continue;
+        }
         if block >= until {
             until = uncommitted_end(block);
         }
@@ -2689,6 +2701,9 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    if crate::memory_hint::cpu_only((start / BLOCK * BLOCK) as u64, (end.div_ceil(BLOCK).saturating_sub(start / BLOCK) * BLOCK) as u64) {
+        return None;
+    }
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -3622,7 +3637,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    crate::static_vram::forget(at, len);
+    crate::memory_hint::forget(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3633,7 +3648,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    crate::static_vram::forget(at, len);
+    crate::memory_hint::forget(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3659,7 +3674,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    crate::static_vram::forget(at, len);
+    crate::memory_hint::forget(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {

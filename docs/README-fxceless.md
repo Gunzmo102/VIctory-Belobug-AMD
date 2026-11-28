@@ -397,21 +397,35 @@ title.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:08ed701ebe8fbb54d53958c3487d3dc93c4c0060e3c2dd80d60ade93b3cfbdab -->
+
 ```text
 # RVAs are hexadecimal and relative to the main title's loaded image.
 patch 0x14A2B0 90 90 90 90
 static_vram 0x1E1D4D6 gpu_readonly_pool
+cpu_only 0x234567 cpu_scratch_pool
 ```
 
-Verify the RVAs for your exact executable build before using either
-directive. A patch changes the in-memory image for this run. A
-`static_vram` RVA points at an x64 call through the import table to
-`XMemVirtualAlloc` or `VirtualAlloc` (directly, or through an import
-jump thunk). Only that call site is tagged. The allocation must be
-a fresh private allocation or reservation. A buffer in a tagged
-reservation uses static backing only if its full range is readable and
-committed when its host copy is created. Placeholder mappings and
-commits into an existing arena are left on the usual path.
+Verify the RVAs for your exact executable build before using these
+directives. A patch changes the in-memory image for this run.
+A `static_vram` or `cpu_only` RVA points at an x64 call through the import
+table to `XMemVirtualAlloc` or `VirtualAlloc` (directly or through an import
+jump thunk). Only that call site is tagged. The allocation must be a
+fresh private allocation or reservation; placeholder mappings and commits
+into an existing arena are left on the usual path.
+
+Use `cpu_only` for memory that the title's GPU never needs. The GPU tracker
+rejects buffers that overlap these ranges and skips dirty probes, uploads,
+and copy-back. CPU memory operations still work normally. Decommitting pages
+preserves the hint; releasing the reservation removes it. The log identifies
+these registrations as CPU-only pools.
+
+A buffer in a `static_vram` reservation uses static backing only if its
+full range is readable and committed when its host copy is created.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Use static pools for buffers fully initialized by the CPU before their
 first GPU use and whose later contents the CPU does not need to change

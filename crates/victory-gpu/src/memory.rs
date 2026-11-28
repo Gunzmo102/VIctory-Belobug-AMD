@@ -270,7 +270,7 @@ impl Memory {
 
     /// The place in `copies` of the copy that holds `page`, if one does.
     fn copy_of(&self, page: u64) -> Option<usize> {
-        if page >= u64::from(MEMORY_PAGES) {
+        if page >= u64::from(MEMORY_PAGES) || crate::memory_hint::cpu_only(page * PAGE, PAGE) {
             return None;
         }
         // SAFETY: an entry of the directory.
@@ -290,7 +290,7 @@ impl Memory {
         // A static buffer already backed by the card is known without a
         // commitment query or a write-watch probe. CPU-side probes elsewhere
         // still check accessibility before touching guest memory.
-        let static_copy = crate::static_vram::containing(at as u64, PAGE).is_some()
+        let static_copy = crate::memory_hint::containing(at as u64, PAGE).is_some()
             && crate::shadow::peek(at as u64, PAGE).is_some_and(|copy| copy.static_vram());
         let ours = static_copy || crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
@@ -515,6 +515,9 @@ impl Memory {
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
         for page in first..end {
+            if crate::memory_hint::cpu_only(page * PAGE, PAGE) {
+                continue;
+            }
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
             };
@@ -553,7 +556,7 @@ impl Memory {
     /// The bytes of a packed structure title memory has at `address` by now,
     /// and its first two dwords.
     fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
-        if address & 0xFF != 0 {
+        if address & 0xFF != 0 || crate::memory_hint::cpu_only(address, 8) {
             return None;
         }
         let mut header = [0u8; 8];
@@ -642,6 +645,9 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+        if crate::memory_hint::cpu_only(page * PAGE, PAGE) {
+            return;
+        }
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;

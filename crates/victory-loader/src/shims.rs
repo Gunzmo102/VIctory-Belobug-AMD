@@ -14,6 +14,7 @@ fn directory(exe: &Path, override_dir: Option<std::ffi::OsString>) -> PathBuf {
 pub enum Directive {
     Patch(u32, Vec<u8>),
     StaticVram(u32, String),
+    CpuOnly(u32, String),
 }
 
 fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
@@ -23,7 +24,10 @@ fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
     }
     let mut words = line.split_whitespace();
     let kind = words.next().unwrap_or_default();
-    if !kind.eq_ignore_ascii_case("patch") && !kind.eq_ignore_ascii_case("static_vram") {
+    if !["patch", "static_vram", "cpu_only"]
+        .iter()
+        .any(|keyword| kind.eq_ignore_ascii_case(keyword))
+    {
         return Err("unknown directive");
     }
     let rva = words.next().ok_or("missing RVA")?;
@@ -58,7 +62,11 @@ fn parse(line: &str) -> Result<Option<Directive>, &'static str> {
         {
             return Err("expected one pool identifier (letters, digits, underscores or hyphens)");
         }
-        Ok(Some(Directive::StaticVram(rva, name.to_owned())))
+        Ok(Some(if kind.eq_ignore_ascii_case("cpu_only") {
+            Directive::CpuOnly(rva, name.to_owned())
+        } else {
+            Directive::StaticVram(rva, name.to_owned())
+        }))
     }
 }
 
@@ -135,7 +143,7 @@ fn visit(dir: &Path, exe: &str, mut apply: impl FnMut(Directive) -> Result<(), S
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{AllocatorHook, apply};
+pub use windows::{AllocatorHook, PoolKind, apply};
 
 #[cfg(test)]
 mod tests {
@@ -165,6 +173,21 @@ mod tests {
             "static_vram 1",
             "static_vram 1 a b",
             "static_vram 1 a/b",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_cpu_only_pools() {
+        assert_eq!(
+            parse("  CpU_OnLy 0x14A2B0 scratch_pool "),
+            Ok(Some(Directive::CpuOnly(0x14a2b0, "scratch_pool".into())))
+        );
+        for line in [
+            "cpu_only nope scratch_pool",
+            "cpu_only 1",
+            "cpu_only 1 pool other",
         ] {
             assert!(parse(line).is_err(), "{line}");
         }

@@ -95,9 +95,11 @@ mod tiles;
 pub mod signature;
 mod switch;
 #[cfg(any(windows, test))]
-mod static_vram;
+mod memory_hint;
+#[cfg(any(windows, test))]
+pub use memory_hint::MemoryHint;
 #[cfg(windows)]
-pub use static_vram::register_static_vram;
+pub use memory_hint::{register_memory_hint, register_static_vram, release_cpu_only};
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]

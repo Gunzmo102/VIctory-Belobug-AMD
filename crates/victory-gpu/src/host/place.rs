@@ -233,7 +233,10 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
-        if !on() {
+        if !on()
+            || crate::memory_hint::cpu_only(src as u64, len as u64)
+            || crate::memory_hint::cpu_only(dst as u64, len as u64)
+        {
             return false;
         }
         let Some(host) = host() else {
